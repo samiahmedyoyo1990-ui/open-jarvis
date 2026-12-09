@@ -1,7 +1,11 @@
 package com.example
 
 import com.example.ai.model.AiEndpointSecurity
+import com.example.ai.model.AiProviderConfig
 import com.example.ai.model.AiProviderType
+import com.example.ai.providers.GeminiDirectProviderAdapter
+import com.example.ai.providers.OpenAiCompatibleProviderAdapter
+import com.example.ai.providers.OpenRouterProviderAdapter
 import com.example.ai.research.VerificationStatus
 import com.example.ai.research.WebResearchAndFactEngine
 import com.example.ai.research.WebSource
@@ -17,6 +21,7 @@ import com.example.github.SkillManifest
 import com.example.github.SkillSecurityInspector
 import com.example.github.SkillToolDefinition
 import com.example.notifications.JarvisNotificationListenerService
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -207,5 +212,33 @@ class JarvisSecurityAndAiTest {
             VerificationStatus.CONFLICTING_SOURCES,
             WebResearchAndFactEngine.parseVerificationStatus("CONFLICTING তথ্য পাওয়া গেছে", hasRetrievedSources = true)
         )
+    }
+
+    @Test
+    fun providerAdapters_rejectInternalWhitespaceKeysBeforeNetworkCall() = runTest {
+        val configs = AiProviderConfig.defaultConfigs()
+        val gemini = GeminiDirectProviderAdapter(configs.first { it.type == AiProviderType.GOOGLE_GEMINI })
+        val openRouter = OpenRouterProviderAdapter(configs.first { it.type == AiProviderType.OPEN_ROUTER })
+        val custom = OpenAiCompatibleProviderAdapter(
+            AiProviderConfig(id = "custom", type = AiProviderType.CUSTOM_OPENAI, name = "Custom")
+        )
+
+        val geminiTest = gemini.testConnection("  AIzaSyTest KeyWithSpace  ")
+        assertFalse(geminiTest.isSuccess)
+        assertEquals(400, geminiTest.statusCode)
+
+        val geminiGen = gemini.generateResponse("hello", emptyList(), "User", "AIzaSyTest\nKey")
+        assertTrue(geminiGen.isError)
+
+        val openRouterTest = openRouter.testConnection("sk-or-v1 bad key")
+        assertFalse(openRouterTest.isSuccess)
+        assertEquals(400, openRouterTest.statusCode)
+
+        val openRouterGen = openRouter.generateResponse("hello", emptyList(), "User", "sk-or-v1\tbad")
+        assertTrue(openRouterGen.isError)
+
+        val customTest = custom.testConnection("sk-custom bad")
+        assertFalse(customTest.isSuccess)
+        assertEquals(400, customTest.statusCode)
     }
 }
