@@ -18,8 +18,8 @@ enum class AiProviderType(
     OPEN_ROUTER(
         displayName = "OpenRouter",
         defaultBaseUrl = "https://openrouter.ai/api/v1",
-        defaultModel = "deepseek/deepseek-chat",
-        description = "Unified gateway providing access to DeepSeek, Claude, Llama 3, GPT-4o, and hundreds of models."
+        defaultModel = "nvidia/nemotron-3.5-super-vl:free",
+        description = "Unified gateway providing access to free & premium models including Nemotron, DeepSeek, Claude, Llama 3, and GPT-4o."
     ),
     CUSTOM_OPENAI(
         displayName = "Custom / OpenAI-Compatible",
@@ -157,7 +157,7 @@ data class AiProviderConfig(
                     type = AiProviderType.OPEN_ROUTER,
                     name = "OpenRouter (BYOK)",
                     baseUrl = AiProviderType.OPEN_ROUTER.defaultBaseUrl,
-                    selectedModel = "deepseek/deepseek-chat"
+                    selectedModel = "nvidia/nemotron-3.5-super-vl:free"
                 ),
                 AiProviderConfig(
                     id = "provider_firebase_builtin",
