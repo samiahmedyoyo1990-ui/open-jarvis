@@ -46,6 +46,7 @@ import com.example.ai.modes.AnswerMode
 import com.example.ai.model.AiModelInfo
 import com.example.ai.model.AiProviderConfig
 import com.example.ai.model.ConnectionTestResult
+import com.example.ai.security.SecureApiKeyStorage
 import com.example.ai.research.FactVerificationReport
 import com.example.ai.research.ResearchResult
 import com.example.ai.research.WebResearchAndFactEngine
@@ -142,6 +143,10 @@ class JarvisViewModel(application: Application) : AndroidViewModel(application) 
         universalAiEngine.fetchModelsForConfig(config, apiKeyOverride)
     fun getSavedApiKey(providerId: String): String? = universalAiEngine.secureStorage.getApiKey(providerId)
     fun hasSavedApiKey(providerId: String): Boolean = universalAiEngine.secureStorage.hasApiKey(providerId)
+    fun diagnoseProviderKey(config: AiProviderConfig): SecureApiKeyStorage.ApiKeyDiagnostic =
+        universalAiEngine.diagnoseProviderKey(config)
+    fun validateApiKeyInput(rawKey: String, allowBlank: Boolean = false): String? =
+        SecureApiKeyStorage.validateApiKey(rawKey, allowBlank)
 
     // 23-System Core Engines
     val multiAgentEngine = MultiAgentEngine(universalAiEngine)
