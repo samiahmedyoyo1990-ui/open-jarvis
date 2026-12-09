@@ -121,7 +121,10 @@ class UniversalAiEngine(private val context: Context) {
 
     fun saveProviderConfig(config: AiProviderConfig, apiKey: String?) {
         if (apiKey != null) {
-            secureStorage.saveApiKey(config.id, apiKey)
+            val cleanKey = SecureApiKeyStorage.normalizeKey(apiKey)
+            if (!SecureApiKeyStorage.hasInternalWhitespace(cleanKey)) {
+                secureStorage.saveApiKey(config.id, cleanKey)
+            }
         }
 
         val updatedList = _allConfigs.value.filter { it.id != config.id } + config
@@ -168,9 +171,18 @@ class UniversalAiEngine(private val context: Context) {
         val config = _allConfigs.value.firstOrNull { it.id == providerId }
             ?: return ConnectionTestResult(false, 404, "প্রোভাইডার কনফিগারেশন পাওয়া যায়নি।")
 
-        val key = apiKeyOverride ?: secureStorage.getApiKey(providerId).orEmpty()
-        val adapter = createAdapter(config)
-        val result = adapter.testConnection(key)
+        val key = SecureApiKeyStorage.normalizeKey(apiKeyOverride ?: secureStorage.getApiKey(providerId))
+        val keyError = if (config.type == AiProviderType.FIREBASE_AI) {
+            null
+        } else {
+            SecureApiKeyStorage.validateApiKey(key, allowBlank = !requiresApiKey(config))
+        }
+
+        val result = if (keyError != null) {
+            ConnectionTestResult(isSuccess = false, statusCode = 400, message = keyError)
+        } else {
+            createAdapter(config).testConnection(key)
+        }
 
         // Update config status
         val updatedConfig = config.copy(
@@ -189,9 +201,14 @@ class UniversalAiEngine(private val context: Context) {
     }
 
     suspend fun fetchModelsForConfig(config: AiProviderConfig, apiKeyOverride: String? = null): List<AiModelInfo> {
-        val key = apiKeyOverride ?: secureStorage.getApiKey(config.id).orEmpty()
+        val key = SecureApiKeyStorage.normalizeKey(apiKeyOverride ?: secureStorage.getApiKey(config.id))
         val adapter = createAdapter(config)
         return adapter.fetchModels(key)
+    }
+
+    fun diagnoseProviderKey(config: AiProviderConfig): SecureApiKeyStorage.ApiKeyDiagnostic {
+        val savedKey = if (config.type == AiProviderType.FIREBASE_AI) null else secureStorage.getApiKey(config.id)
+        return SecureApiKeyStorage.diagnoseKey(savedKey, config.type)
     }
 
     private fun requiresApiKey(config: AiProviderConfig): Boolean {
@@ -243,12 +260,18 @@ class UniversalAiEngine(private val context: Context) {
         callBlock: suspend (UniversalAiProvider, String) -> AiAssistantResponse
     ): AiAssistantResponse {
         val active = _activeConfig.value
-        val activeKey = secureStorage.getApiKey(active.id).orEmpty()
+        val activeKey = SecureApiKeyStorage.normalizeKey(secureStorage.getApiKey(active.id))
 
         // Explicit BYOK validation: do not silently leak user prompts to Firebase when user selected a BYOK provider
         if (requiresApiKey(active) && activeKey.isBlank()) {
             return AiAssistantResponse(
                 replyText = "${active.name} এর API Key কনফিগার করা নেই। অনুগ্রহ করে সেটিংস -> 'AI Providers' এ গিয়ে আপনার API Key যুক্ত করুন অথবা Firebase AI প্রোভাইডার নির্বাচন করুন।",
+                isError = true
+            )
+        }
+        if (active.type != AiProviderType.FIREBASE_AI && SecureApiKeyStorage.hasInternalWhitespace(activeKey)) {
+            return AiAssistantResponse(
+                replyText = "${active.name}-এর সংরক্ষিত API Key-এ স্পেস বা নতুন লাইন রয়েছে। অনুগ্রহ করে সেটিংস -> 'AI Providers' এ গিয়ে সঠিক কী পুনরায় সংরক্ষণ করুন।",
                 isError = true
             )
         }
@@ -292,8 +315,9 @@ class UniversalAiEngine(private val context: Context) {
     ): AiAssistantResponse? {
         val backup = _backupConfig.value ?: return null
         if (backup.id == activeId) return null
-        val backupKey = secureStorage.getApiKey(backup.id).orEmpty()
+        val backupKey = SecureApiKeyStorage.normalizeKey(secureStorage.getApiKey(backup.id))
         if (requiresApiKey(backup) && backupKey.isBlank()) return null
+        if (backup.type != AiProviderType.FIREBASE_AI && SecureApiKeyStorage.hasInternalWhitespace(backupKey)) return null
 
         return try {
             val backupAdapter = createAdapter(backup)

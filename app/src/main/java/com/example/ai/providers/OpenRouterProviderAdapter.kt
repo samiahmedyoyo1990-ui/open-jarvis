@@ -8,6 +8,7 @@ import com.example.ai.model.AiModelInfo
 import com.example.ai.model.AiProviderConfig
 import com.example.ai.model.AiProviderType
 import com.example.ai.model.ConnectionTestResult
+import com.example.ai.security.SecureApiKeyStorage
 import com.example.data.local.entity.ConversationEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -38,11 +39,13 @@ class OpenRouterProviderAdapter(
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
     override suspend fun testConnection(apiKey: String): ConnectionTestResult = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) {
+        val cleanKey = SecureApiKeyStorage.normalizeKey(apiKey)
+        val keyError = SecureApiKeyStorage.validateApiKey(cleanKey)
+        if (keyError != null) {
             return@withContext ConnectionTestResult(
                 isSuccess = false,
                 statusCode = 400,
-                message = "OpenRouter API Key প্রদান করা হয়নি।"
+                message = keyError
             )
         }
 
@@ -55,7 +58,7 @@ class OpenRouterProviderAdapter(
 
         val request = Request.Builder()
             .url(url)
-            .addHeader("Authorization", "Bearer $apiKey")
+            .addHeader("Authorization", "Bearer $cleanKey")
             .addHeader("HTTP-Referer", "https://github.com/samiahmedyoyo1990-ui/open-jarvis")
             .addHeader("X-Title", "JARVIS AI Assistant")
             .get()
@@ -81,7 +84,7 @@ class OpenRouterProviderAdapter(
                         discoveredModelCount = count
                     )
                 } else {
-                    val errorMsg = parseErrorMessage(response.code, body, apiKey)
+                    val errorMsg = parseErrorMessage(response.code, body, cleanKey)
                     ConnectionTestResult(
                         isSuccess = false,
                         statusCode = response.code,
@@ -102,13 +105,14 @@ class OpenRouterProviderAdapter(
             ConnectionTestResult(
                 isSuccess = false,
                 statusCode = 0,
-                message = "অনাকাঙ্ক্ষিত ত্রুটি: ${AiEndpointSecurity.redactSecret(e.localizedMessage.orEmpty(), apiKey)}"
+                message = "অনাকাঙ্ক্ষিত ত্রুটি: ${AiEndpointSecurity.redactSecret(e.localizedMessage.orEmpty(), cleanKey)}"
             )
         }
     }
 
     override suspend fun fetchModels(apiKey: String): List<AiModelInfo> = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) return@withContext defaultModels()
+        val cleanKey = SecureApiKeyStorage.normalizeKey(apiKey)
+        if (SecureApiKeyStorage.validateApiKey(cleanKey) != null) return@withContext defaultModels()
 
         val baseUrl = config.baseUrl.trimEnd('/')
         if (!AiEndpointSecurity.isValidEndpointUrl(baseUrl)) return@withContext defaultModels()
@@ -116,7 +120,7 @@ class OpenRouterProviderAdapter(
 
         val request = Request.Builder()
             .url(url)
-            .addHeader("Authorization", "Bearer $apiKey")
+            .addHeader("Authorization", "Bearer $cleanKey")
             .addHeader("HTTP-Referer", "https://github.com/samiahmedyoyo1990-ui/open-jarvis")
             .addHeader("X-Title", "JARVIS AI Assistant")
             .get()
@@ -200,9 +204,17 @@ class OpenRouterProviderAdapter(
         history: List<ConversationEntity>,
         apiKey: String
     ): AiAssistantResponse = withContext(Dispatchers.IO) {
-        if (apiKey.isBlank()) {
+        val cleanKey = SecureApiKeyStorage.normalizeKey(apiKey)
+        if (cleanKey.isBlank()) {
             return@withContext AiAssistantResponse(
-                replyText = "OpenRouter API Key কনফিগার করা নেই। অনুগ্রহ করে সেটিংস -> 'AI Provider Manager' এ গিয়ে আপনার নিজস্ব OpenRouter API Key যুক্ত করুন।",
+                replyText = "OpenRouter API Key কনফিগার করা নেই। অনুগ্রহ করে সেটিংস -> 'AI Providers' এ গিয়ে openrouter.ai/keys থেকে তৈরি আপনার নিজস্ব OpenRouter API Key যুক্ত করুন।",
+                isError = true
+            )
+        }
+        val keyValidationError = SecureApiKeyStorage.validateApiKey(cleanKey)
+        if (keyValidationError != null) {
+            return@withContext AiAssistantResponse(
+                replyText = keyValidationError,
                 isError = true
             )
         }
@@ -217,7 +229,7 @@ class OpenRouterProviderAdapter(
         val url = "$baseUrl/chat/completions"
 
         val payload = JSONObject().apply {
-            put("model", config.selectedModel.trim())
+            put("model", config.selectedModel.trim().ifBlank { AiProviderType.OPEN_ROUTER.defaultModel })
 
             val messagesArray = JSONArray()
             messagesArray.put(JSONObject().apply {
@@ -244,7 +256,7 @@ class OpenRouterProviderAdapter(
         val requestBody = payload.toString().toRequestBody(JSON_MEDIA_TYPE)
         val request = Request.Builder()
             .url(url)
-            .addHeader("Authorization", "Bearer $apiKey")
+            .addHeader("Authorization", "Bearer $cleanKey")
             .addHeader("HTTP-Referer", "https://github.com/samiahmedyoyo1990-ui/open-jarvis")
             .addHeader("X-Title", "JARVIS Personal Assistant")
             .post(requestBody)
@@ -255,7 +267,7 @@ class OpenRouterProviderAdapter(
                 val body = response.body?.string().orEmpty()
 
                 if (!response.isSuccessful) {
-                    val errorText = parseErrorMessage(response.code, body, apiKey)
+                    val errorText = parseErrorMessage(response.code, body, cleanKey)
                     return@withContext AiAssistantResponse(
                         replyText = errorText,
                         isError = true,
@@ -295,7 +307,7 @@ class OpenRouterProviderAdapter(
             )
         } catch (e: Exception) {
             AiAssistantResponse(
-                replyText = "OpenRouter প্রসেসিং ত্রুটি: ${AiEndpointSecurity.redactSecret(e.localizedMessage.orEmpty(), apiKey)}",
+                replyText = "OpenRouter প্রসেসিং ত্রুটি: ${AiEndpointSecurity.redactSecret(e.localizedMessage.orEmpty(), cleanKey)}",
                 isError = true
             )
         }
@@ -310,22 +322,24 @@ class OpenRouterProviderAdapter(
         }
         val serverMessage = rawServerMessage?.let { AiEndpointSecurity.redactSecret(it, apiKey) }
         val details = if (!serverMessage.isNullOrBlank()) " ($serverMessage)" else ""
+        val authHint = "মনে রাখবেন: AI Studio-এর \"Default Gemini API Key\" শুধুমাত্র AI Studio ওয়েব অ্যাপের ভেতরেই কাজ করে এবং সরাসরি API কলে প্রত্যাখ্যাত হয়। OpenRouter ব্যবহার করতে openrouter.ai/keys থেকে ব্যক্তিগত Key (অথবা Gemini-র জন্য aistudio.google.com/apikey থেকে ব্যক্তিগত Key) তৈরি করে পেস্ট করুন।"
 
         return when (statusCode) {
-            400 -> "ভুল রিকোয়েস্ট বা প্যারামিটার$details (HTTP 400)"
-            401 -> "OpenRouter API Key সঠিক নয়$details (HTTP 401 Unauthorized)"
-            402 -> "OpenRouter একাউন্টে ব্যালেন্স বা ক্রেডিট অপর্যাপ্ত$details (HTTP 402 Payment Required)"
-            403 -> "অ্যাক্সেস অনুমোদিত নয়$details (HTTP 403 Forbidden)"
-            404 -> "মডেল '${config.selectedModel}' পাওয়া যায়নি$details (HTTP 404)"
-            429 -> "রেট লিমিট অতিক্রম করেছে$details (HTTP 429 Too Many Requests)"
-            500, 502, 503 -> "OpenRouter সার্ভার সাময়িকভাবে ডাউন$details (HTTP $statusCode)"
-            else -> "OpenRouter ত্রুটি: HTTP $statusCode $details"
+            400 -> "ভুল রিকোয়েস্ট বা প্যারামিটার$details (HTTP 400)। অনুগ্রহ করে API Key (বাড়তি স্পেস ছাড়া) ও Model ID যাচাই করুন।"
+            401 -> "OpenRouter API Key সঠিক নয়$details (HTTP 401 Unauthorized)। $authHint"
+            402 -> "OpenRouter একাউন্টে ব্যালেন্স বা ক্রেডিট অপর্যাপ্ত$details (HTTP 402 Payment Required)। ফ্রি মডেল (${AiProviderType.OPEN_ROUTER.defaultModel}) নির্বাচন করুন অথবা openrouter.ai-তে ক্রেডিট যোগ করুন।"
+            403 -> "অ্যাক্সেস অনুমোদিত নয়$details (HTTP 403 Forbidden)। $authHint"
+            404 -> "মডেল '${config.selectedModel}' পাওয়া যায়নি$details (HTTP 404)। AI Providers সেটিংস থেকে সঠিক মডেল নির্বাচন করুন।"
+            429 -> "OpenRouter কোটা শেষ বা রেট লিমিট অতিক্রম করেছে$details (HTTP 429 Too Many Requests)। অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করে পুনরায় চেষ্টা করুন অথবা AI Providers থেকে অন্য প্রোভাইডার/মডেলে সুইচ করুন।"
+            500, 502, 503 -> "OpenRouter সার্ভার সাময়িকভাবে ডাউন$details (HTTP $statusCode)। কিছুক্ষণ পর চেষ্টা করুন অথবা অন্য প্রোভাইডারে সুইচ করুন।"
+            else -> "OpenRouter ত্রুটি: HTTP $statusCode$details"
         }
     }
 
     private fun defaultModels(): List<AiModelInfo> {
         return listOf(
-            AiModelInfo("deepseek/deepseek-chat", "DeepSeek V3 (Recommended)", "অত্যন্ত বুদ্ধিমান ও সাশ্রয়ী চ্যাট মডেল", 64000),
+            AiModelInfo("nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL (Free Default)", "বিনামূল্যে ব্যবহারযোগ্য দ্রুত ও মাল্টিমোডাল মডেল", 131072, isFree = true),
+            AiModelInfo("deepseek/deepseek-chat", "DeepSeek V3", "অত্যন্ত বুদ্ধিমান ও সাশ্রয়ী চ্যাট মডেল", 64000),
             AiModelInfo("deepseek/deepseek-r1", "DeepSeek R1 (Reasoning)", "উচ্চতর লজিক ও যুক্তিনির্ভর রিজনিং মডেল", 64000),
             AiModelInfo("meta-llama/llama-3.3-70b-instruct", "Llama 3.3 70B Instruct", "মেটার শক্তিশালী ওপেন ওয়েটস ফ্ল্যাগশিপ মডেল", 131072),
             AiModelInfo("anthropic/claude-3.5-sonnet", "Claude 3.5 Sonnet", "অসাধারণ কোডিং ও স্বাভাবিক কথোপকথন", 200000),

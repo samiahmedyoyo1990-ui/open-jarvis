@@ -8,6 +8,7 @@ import com.example.ai.model.AiModelInfo
 import com.example.ai.model.AiProviderConfig
 import com.example.ai.model.AiProviderType
 import com.example.ai.model.ConnectionTestResult
+import com.example.ai.security.SecureApiKeyStorage
 import com.example.data.local.entity.ConversationEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +43,16 @@ class OpenAiCompatibleProviderAdapter(
     }
 
     override suspend fun testConnection(apiKey: String): ConnectionTestResult = withContext(Dispatchers.IO) {
+        val cleanKey = SecureApiKeyStorage.normalizeKey(apiKey)
+        val keyError = SecureApiKeyStorage.validateApiKey(cleanKey, allowBlank = true)
+        if (keyError != null) {
+            return@withContext ConnectionTestResult(
+                isSuccess = false,
+                statusCode = 400,
+                message = keyError
+            )
+        }
+
         val baseUrl = normalizedBaseUrl()
         if (!AiEndpointSecurity.isValidEndpointUrl(baseUrl)) {
             return@withContext ConnectionTestResult(
@@ -55,8 +66,8 @@ class OpenAiCompatibleProviderAdapter(
         val requestBuilder = Request.Builder()
             .url("$baseUrl/models")
             .get()
-        if (apiKey.isNotBlank()) {
-            requestBuilder.addHeader("Authorization", "Bearer $apiKey")
+        if (cleanKey.isNotBlank()) {
+            requestBuilder.addHeader("Authorization", "Bearer $cleanKey")
         }
 
         try {
@@ -80,7 +91,7 @@ class OpenAiCompatibleProviderAdapter(
                     ConnectionTestResult(
                         isSuccess = false,
                         statusCode = response.code,
-                        message = parseErrorMessage(response.code, body, apiKey),
+                        message = parseErrorMessage(response.code, body, cleanKey),
                         latencyMs = latency
                     )
                 }
@@ -97,20 +108,25 @@ class OpenAiCompatibleProviderAdapter(
             ConnectionTestResult(
                 isSuccess = false,
                 statusCode = 0,
-                message = "কানেকশন ত্রুটি: ${AiEndpointSecurity.redactSecret(e.localizedMessage.orEmpty(), apiKey)}"
+                message = "কানেকশন ত্রুটি: ${AiEndpointSecurity.redactSecret(e.localizedMessage.orEmpty(), cleanKey)}"
             )
         }
     }
 
     override suspend fun fetchModels(apiKey: String): List<AiModelInfo> = withContext(Dispatchers.IO) {
+        val cleanKey = SecureApiKeyStorage.normalizeKey(apiKey)
+        if (SecureApiKeyStorage.validateApiKey(cleanKey, allowBlank = true) != null) {
+            return@withContext defaultModels()
+        }
+
         val baseUrl = normalizedBaseUrl()
         if (!AiEndpointSecurity.isValidEndpointUrl(baseUrl)) return@withContext defaultModels()
 
         val requestBuilder = Request.Builder()
             .url("$baseUrl/models")
             .get()
-        if (apiKey.isNotBlank()) {
-            requestBuilder.addHeader("Authorization", "Bearer $apiKey")
+        if (cleanKey.isNotBlank()) {
+            requestBuilder.addHeader("Authorization", "Bearer $cleanKey")
         }
 
         try {
@@ -188,6 +204,15 @@ class OpenAiCompatibleProviderAdapter(
         history: List<ConversationEntity>,
         apiKey: String
     ): AiAssistantResponse = withContext(Dispatchers.IO) {
+        val cleanKey = SecureApiKeyStorage.normalizeKey(apiKey)
+        val keyError = SecureApiKeyStorage.validateApiKey(cleanKey, allowBlank = true)
+        if (keyError != null) {
+            return@withContext AiAssistantResponse(
+                replyText = keyError,
+                isError = true
+            )
+        }
+
         val baseUrl = normalizedBaseUrl()
         if (!AiEndpointSecurity.isValidEndpointUrl(baseUrl)) {
             return@withContext AiAssistantResponse(
@@ -221,8 +246,8 @@ class OpenAiCompatibleProviderAdapter(
         val requestBuilder = Request.Builder()
             .url("$baseUrl/chat/completions")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-        if (apiKey.isNotBlank()) {
-            requestBuilder.addHeader("Authorization", "Bearer $apiKey")
+        if (cleanKey.isNotBlank()) {
+            requestBuilder.addHeader("Authorization", "Bearer $cleanKey")
         }
 
         try {
@@ -230,7 +255,7 @@ class OpenAiCompatibleProviderAdapter(
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     return@withContext AiAssistantResponse(
-                        replyText = parseErrorMessage(response.code, body, apiKey),
+                        replyText = parseErrorMessage(response.code, body, cleanKey),
                         isError = true,
                         isRetryableError = AiEndpointSecurity.isRetryableStatusCode(response.code)
                     )
@@ -268,7 +293,7 @@ class OpenAiCompatibleProviderAdapter(
             )
         } catch (e: Exception) {
             AiAssistantResponse(
-                replyText = "কাস্টম প্রোভাইডার ত্রুটি: ${AiEndpointSecurity.redactSecret(e.localizedMessage.orEmpty(), apiKey)}",
+                replyText = "কাস্টম প্রোভাইডার ত্রুটি: ${AiEndpointSecurity.redactSecret(e.localizedMessage.orEmpty(), cleanKey)}",
                 isError = true
             )
         }
@@ -283,10 +308,10 @@ class OpenAiCompatibleProviderAdapter(
         val cleanMsg = rawServerMsg?.let { AiEndpointSecurity.redactSecret(it, apiKey) }
         val details = if (!cleanMsg.isNullOrBlank()) " ($cleanMsg)" else ""
         return when (statusCode) {
-            401, 403 -> "API Key সঠিক নয় বা অনুমতি নেই$details (HTTP $statusCode)"
-            404 -> "মডেল '${config.selectedModel}' বা এন্ডপয়েন্ট পাওয়া যায়নি$details (HTTP 404)"
-            429 -> "রেট লিমিট বা কোটা অতিক্রম করেছে$details (HTTP 429)"
-            in 500..599 -> "সার্ভার সাময়িকভাবে অনুপলব্ধ$details (HTTP $statusCode)"
+            401, 403 -> "API Key সঠিক নয় বা অনুমতি নেই$details (HTTP $statusCode)। অনুগ্রহ করে প্রোভাইডারের ড্যাশবোর্ড থেকে বৈধ ব্যক্তিগত API Key নিয়ে বাড়তি স্পেস ছাড়া পেস্ট করুন।"
+            404 -> "মডেল '${config.selectedModel}' বা এন্ডপয়েন্ট পাওয়া যায়নি$details (HTTP 404)। Base URL এবং Model ID যাচাই করুন।"
+            429 -> "রেট লিমিট বা কোটা অতিক্রম করেছে$details (HTTP 429)। অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন অথবা AI Providers থেকে অন্য প্রোভাইডারে সুইচ করুন।"
+            in 500..599 -> "সার্ভার সাময়িকভাবে অনুপলব্ধ$details (HTTP $statusCode)। কিছুক্ষণ পর চেষ্টা করুন।"
             else -> "প্রোভাইডার ত্রুটি: HTTP $statusCode$details"
         }
     }

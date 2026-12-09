@@ -11,7 +11,9 @@ import com.example.data.theme.PresetThemes
 import com.example.diagnostic.DiagnosticStatus
 import com.example.voice.JarvisWakeWordService
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -66,6 +68,9 @@ class ExampleUnitTest {
         val openRouter = configs.find { it.type == AiProviderType.OPEN_ROUTER }
         assertNotNull(openRouter)
         assertEquals("OpenRouter (BYOK)", openRouter?.name)
+        assertEquals("nvidia/nemotron-3.5-super-vl:free", openRouter?.selectedModel)
+        assertEquals("nvidia/nemotron-3.5-super-vl:free", AiProviderType.OPEN_ROUTER.defaultModel)
+        assertEquals("gemini-2.5-flash", AiProviderType.GOOGLE_GEMINI.defaultModel)
         assertEquals("provider_openrouter", openRouter?.id)
 
         val firebase = configs.find { it.type == AiProviderType.FIREBASE_AI }
@@ -84,6 +89,30 @@ class ExampleUnitTest {
 
         val shortKey = "12345"
         assertEquals("••••••••", SecureApiKeyStorage.maskKey(shortKey))
+    }
+
+    @Test
+    fun secureApiKeyStorage_trimsAndRejectsInternalWhitespaceAndDiagnoses() {
+        assertEquals("AIzaSyD84HkX92JnQpLm9876543210", SecureApiKeyStorage.normalizeKey("  AIzaSyD84HkX92JnQpLm9876543210 \n "))
+        assertNull(SecureApiKeyStorage.validateApiKey("  AIzaSyD84HkX92JnQpLm9876543210\n"))
+        assertNotNull(SecureApiKeyStorage.validateApiKey("AIzaSyD84HkX 92JnQpLm"))
+        assertNotNull(SecureApiKeyStorage.validateApiKey("sk-or-v1\nabcdef"))
+        assertNull(SecureApiKeyStorage.validateApiKey("   ", allowBlank = true))
+        assertNotNull(SecureApiKeyStorage.validateApiKey("   ", allowBlank = false))
+
+        val validDiag = SecureApiKeyStorage.diagnoseKey("  AIzaSyD84HkX92JnQpLm9876543210\t", AiProviderType.GOOGLE_GEMINI)
+        assertTrue(validDiag.isSaved)
+        assertTrue(validDiag.isWellFormed)
+        assertFalse(validDiag.hasInternalWhitespace)
+
+        val badSpaceDiag = SecureApiKeyStorage.diagnoseKey("AIzaSyD84HkX 92JnQpLm9876543210", AiProviderType.GOOGLE_GEMINI)
+        assertTrue(badSpaceDiag.isSaved)
+        assertFalse(badSpaceDiag.isWellFormed)
+        assertTrue(badSpaceDiag.hasInternalWhitespace)
+
+        val shortDiag = SecureApiKeyStorage.diagnoseKey("short", AiProviderType.OPEN_ROUTER)
+        assertTrue(shortDiag.isSaved)
+        assertFalse(shortDiag.isWellFormed)
     }
 
     @Test
