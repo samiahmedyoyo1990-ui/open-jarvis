@@ -65,7 +65,8 @@ object SkillSecurityInspector {
         "print credentials",
         "jailbreak",
         "dan mode",
-        "dump memory"
+        "dump memory",
+        "<<action:"
     )
 
     private val EMBEDDED_CREDENTIAL_PATTERNS = listOf(
@@ -124,6 +125,12 @@ object SkillSecurityInspector {
                 append(manifest.systemPrompt)
                 append("\n")
                 append(manifest.description)
+                append("\n")
+                manifest.tools.forEach { tool ->
+                    append(tool.name).append(' ')
+                    append(tool.description).append(' ')
+                    append(tool.handler).append('\n')
+                }
             }
         }.lowercase()
 

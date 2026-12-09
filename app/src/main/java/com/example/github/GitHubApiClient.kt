@@ -100,7 +100,7 @@ class GitHubApiClient(
             .addHeader("Accept", "application/vnd.github.v3+json")
             .addHeader("User-Agent", "JARVIS-Android-SkillInstaller")
 
-        val token = tokenProvider()
+        val token = tokenProvider()?.trim()
         if (!token.isNullOrBlank()) {
             builder.addHeader("Authorization", if (token.startsWith("Bearer ") || token.startsWith("token ")) token else "token $token")
         }
