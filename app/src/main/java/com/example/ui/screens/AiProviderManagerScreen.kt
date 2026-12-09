@@ -90,6 +90,7 @@ import com.example.ai.model.ConnectionTestResult
 import com.example.ai.security.SecureApiKeyStorage
 import com.example.ui.JarvisViewModel
 import com.example.ui.components.CyberCard
+import com.example.ui.theme.AmberAlert
 import com.example.ui.theme.JarvisTheme
 import com.example.ui.theme.NeonEmerald
 import com.example.ui.theme.RedAlert
@@ -438,8 +439,15 @@ fun AiProviderManagerScreen(
 
             allConfigs.forEach { config ->
                 val isActive = config.id == activeConfig.id
-                val hasKey = viewModel.hasSavedApiKey(config.id) || config.type == AiProviderType.FIREBASE_AI
+                val keyDiag = viewModel.diagnoseProviderKey(config)
+                val hasKey = keyDiag.isSaved || config.type == AiProviderType.FIREBASE_AI
                 val maskedKey = viewModel.getSavedApiKey(config.id)?.let { SecureApiKeyStorage.maskKey(it) } ?: "No Key Configured"
+                val lastTestColor = when {
+                    config.type == AiProviderType.FIREBASE_AI && config.lastTestedTime == 0L -> JarvisTheme.config.textSecondary
+                    config.lastTestedTime == 0L -> JarvisTheme.config.textSecondary
+                    config.lastConnectionSuccess -> NeonEmerald
+                    else -> RedAlert
+                }
 
                 CyberCard(
                     glowColor = if (isActive) JarvisTheme.config.primaryAccent else JarvisTheme.config.borderGlow,
@@ -512,6 +520,54 @@ fun AiProviderManagerScreen(
                         }
 
                         Spacer(modifier = Modifier.height(8.dp))
+
+                        // Key Diagnostic Block (Saved, Well-Formed, Last Test Result)
+                        Surface(
+                            color = JarvisTheme.config.surfaceColor.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = androidx.compose.foundation.BorderStroke(
+                                1.dp,
+                                when {
+                                    config.type == AiProviderType.FIREBASE_AI -> JarvisTheme.config.borderGlow
+                                    !keyDiag.isSaved -> RedAlert.copy(alpha = 0.35f)
+                                    !keyDiag.isWellFormed -> AmberAlert.copy(alpha = 0.45f)
+                                    config.lastTestedTime > 0L && !config.lastConnectionSuccess -> RedAlert.copy(alpha = 0.35f)
+                                    else -> NeonEmerald.copy(alpha = 0.35f)
+                                }
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = "KEY DIAGNOSTIC",
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = JarvisTheme.config.primaryAccent
+                                )
+                                Text(
+                                    text = "• Saved: ${if (config.type == AiProviderType.FIREBASE_AI) "Built-in" else if (keyDiag.isSaved) "হ্যাঁ (সংরক্ষিত)" else "না (কী নেই)"}",
+                                    fontSize = 10.sp,
+                                    color = if (hasKey) NeonEmerald else RedAlert
+                                )
+                                Text(
+                                    text = "• Format: ${keyDiag.summary}",
+                                    fontSize = 10.sp,
+                                    color = if (keyDiag.isWellFormed) NeonEmerald else if (keyDiag.isSaved) AmberAlert else JarvisTheme.config.textSecondary
+                                )
+                                Text(
+                                    text = "• Last Test: ${config.lastStatusMessage}",
+                                    fontSize = 10.sp,
+                                    color = lastTestColor,
+                                    lineHeight = 14.sp
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
 
                         // Key Status & Action row
                         Row(
@@ -598,8 +654,8 @@ fun AiProviderManagerScreen(
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = "• সমস্ত API Key ডিভাইসের Android Keystore AES-256 GCM চিপ দ্বারা এনক্রিপ্ট হয়ে সংরক্ষিত থাকে।\n" +
-                               "• গুগল জেমিনির সম্পূর্ণ ফ্রি API Key পাওয়ার ওয়েবসাইট: aistudio.google.com\n" +
-                               "• OpenRouter এর মাল্টি-মডেল কি পাওয়ার ওয়েবসাইট: openrouter.ai/keys\n" +
+                               "• Google Gemini-র ব্যক্তিগত ফ্রি API Key তৈরি করুন: aistudio.google.com/apikey (AI Studio-এর Default Key শুধুমাত্র ওয়েব অ্যাপে কাজ করে)।\n" +
+                               "• OpenRouter-এর ফ্রি ও মাল্টি-মডেল Key পাবেন: openrouter.ai/keys\n" +
                                "• একাধিক প্রোফাইল যোগ করে ইচ্ছামতো যেকোনো সময় সুইচ করতে পারেন।",
                         fontSize = 10.sp,
                         color = JarvisTheme.config.textSecondary,
@@ -612,20 +668,24 @@ fun AiProviderManagerScreen(
 
     // DIALOG: ADD / EDIT AI PROVIDER CONFIG
     if (showEditDialog && editingConfig != null) {
-        var currentEditType by remember { mutableStateOf(editingConfig!!.type) }
-        var profileName by remember { mutableStateOf(editingConfig!!.name) }
-        var inputApiKey by remember { mutableStateOf(viewModel.getSavedApiKey(editingConfig!!.id).orEmpty()) }
-        var baseUrl by remember { mutableStateOf(editingConfig!!.baseUrl) }
-        var selectedModel by remember { mutableStateOf(editingConfig!!.selectedModel) }
-        var temperature by remember { mutableFloatStateOf(editingConfig!!.temperature) }
-        var showPassword by remember { mutableStateOf(false) }
+        val currentConfig = editingConfig!!
+        var currentEditType by remember(currentConfig.id) { mutableStateOf(currentConfig.type) }
+        var profileName by remember(currentConfig.id) { mutableStateOf(currentConfig.name) }
+        var inputApiKey by remember(currentConfig.id) { mutableStateOf(viewModel.getSavedApiKey(currentConfig.id).orEmpty()) }
+        var baseUrl by remember(currentConfig.id) { mutableStateOf(currentConfig.baseUrl) }
+        var selectedModel by remember(currentConfig.id) { mutableStateOf(currentConfig.selectedModel) }
+        var temperature by remember(currentConfig.id) { mutableFloatStateOf(currentConfig.temperature) }
+        var showPassword by remember(currentConfig.id) { mutableStateOf(false) }
 
-        var isFetchingModels by remember { mutableStateOf(false) }
-        var fetchedModels by remember { mutableStateOf<List<AiModelInfo>>(emptyList()) }
-        var modelsExpanded by remember { mutableStateOf(false) }
+        var isFetchingModels by remember(currentConfig.id) { mutableStateOf(false) }
+        var fetchedModels by remember(currentConfig.id) { mutableStateOf<List<AiModelInfo>>(emptyList()) }
+        var modelsExpanded by remember(currentConfig.id) { mutableStateOf(false) }
 
-        var isTestingInDialog by remember { mutableStateOf(false) }
-        var testResultInDialog by remember { mutableStateOf<ConnectionTestResult?>(null) }
+        var isTestingInDialog by remember(currentConfig.id) { mutableStateOf(false) }
+        var testResultInDialog by remember(currentConfig.id) { mutableStateOf<ConnectionTestResult?>(null) }
+        val inlineKeyDiag = remember(inputApiKey, currentEditType) {
+            SecureApiKeyStorage.diagnoseKey(inputApiKey, currentEditType)
+        }
 
         AlertDialog(
             onDismissRequest = { showEditDialog = false },
@@ -707,7 +767,7 @@ fun AiProviderManagerScreen(
                                 IconButton(onClick = {
                                     val clip = clipboardManager.getText()?.text
                                     if (!clip.isNullOrBlank()) {
-                                        inputApiKey = clip.trim()
+                                        inputApiKey = SecureApiKeyStorage.normalizeKey(clip)
                                     }
                                 }) {
                                     Icon(
@@ -725,6 +785,19 @@ fun AiProviderManagerScreen(
                             unfocusedBorderColor = JarvisTheme.config.borderGlow
                         )
                     )
+
+                    if (currentEditType != AiProviderType.FIREBASE_AI) {
+                        Text(
+                            text = "Diagnostic: ${inlineKeyDiag.summary}",
+                            fontSize = 10.sp,
+                            color = when {
+                                !inlineKeyDiag.isSaved -> JarvisTheme.config.textSecondary
+                                inlineKeyDiag.hasInternalWhitespace -> RedAlert
+                                !inlineKeyDiag.isWellFormed -> AmberAlert
+                                else -> NeonEmerald
+                            }
+                        )
+                    }
 
                     // Model Selection & Discovery
                     Row(
@@ -746,6 +819,20 @@ fun AiProviderManagerScreen(
                                     )
                                     return@TextButton
                                 }
+                                val trimmedKey = SecureApiKeyStorage.normalizeKey(inputApiKey)
+                                val keyError = if (currentEditType == AiProviderType.FIREBASE_AI) {
+                                    null
+                                } else {
+                                    viewModel.validateApiKeyInput(trimmedKey, allowBlank = true)
+                                }
+                                if (keyError != null) {
+                                    testResultInDialog = ConnectionTestResult(
+                                        isSuccess = false,
+                                        statusCode = 400,
+                                        message = keyError
+                                    )
+                                    return@TextButton
+                                }
                                 isFetchingModels = true
                                 coroutineScope.launch {
                                     val tempConfig = editingConfig!!.copy(
@@ -753,7 +840,7 @@ fun AiProviderManagerScreen(
                                         baseUrl = resolvedUrl,
                                         selectedModel = selectedModel.trim().ifBlank { currentEditType.defaultModel }
                                     )
-                                    val models = viewModel.fetchModelsForConfig(tempConfig, inputApiKey)
+                                    val models = viewModel.fetchModelsForConfig(tempConfig, trimmedKey)
                                     fetchedModels = models
                                     isFetchingModels = false
                                     if (models.isNotEmpty()) {
@@ -854,16 +941,34 @@ fun AiProviderManagerScreen(
                     // Test Connection Button in Dialog
                     OutlinedButton(
                         onClick = {
+                            val trimmedKey = SecureApiKeyStorage.normalizeKey(inputApiKey)
+                            val allowBlankKey = currentEditType == AiProviderType.FIREBASE_AI ||
+                                (currentEditType == AiProviderType.CUSTOM_OPENAI && baseUrl.trim().lowercase().startsWith("http://"))
+                            val keyError = if (currentEditType == AiProviderType.FIREBASE_AI) {
+                                null
+                            } else {
+                                viewModel.validateApiKeyInput(trimmedKey, allowBlank = allowBlankKey)
+                            }
+                            if (keyError != null) {
+                                testResultInDialog = ConnectionTestResult(
+                                    isSuccess = false,
+                                    statusCode = 400,
+                                    message = keyError
+                                )
+                                return@OutlinedButton
+                            }
+
+                            inputApiKey = trimmedKey
                             isTestingInDialog = true
                             testResultInDialog = null
                             coroutineScope.launch {
                                 val tempConfig = editingConfig!!.copy(
                                     type = currentEditType,
-                                    baseUrl = baseUrl.trim(),
-                                    selectedModel = selectedModel.trim()
+                                    baseUrl = baseUrl.trim().ifBlank { currentEditType.defaultBaseUrl },
+                                    selectedModel = selectedModel.trim().ifBlank { currentEditType.defaultModel }
                                 )
-                                viewModel.saveAiProviderConfig(tempConfig, inputApiKey)
-                                val res = viewModel.testAiConnection(tempConfig.id, inputApiKey)
+                                viewModel.saveAiProviderConfig(tempConfig, trimmedKey)
+                                val res = viewModel.testAiConnection(tempConfig.id, trimmedKey)
                                 testResultInDialog = res
                                 isTestingInDialog = false
                             }
@@ -902,6 +1007,20 @@ fun AiProviderManagerScreen(
             confirmButton = {
                 Button(
                     onClick = {
+                        val trimmedKey = SecureApiKeyStorage.normalizeKey(inputApiKey)
+                        if (currentEditType != AiProviderType.FIREBASE_AI && trimmedKey.isNotEmpty()) {
+                            val keyError = viewModel.validateApiKeyInput(trimmedKey, allowBlank = true)
+                            if (keyError != null) {
+                                testResultInDialog = ConnectionTestResult(
+                                    isSuccess = false,
+                                    statusCode = 400,
+                                    message = keyError
+                                )
+                                Toast.makeText(context, keyError, Toast.LENGTH_LONG).show()
+                                return@Button
+                            }
+                        }
+
                         val resolvedUrl = baseUrl.trim().ifBlank { currentEditType.defaultBaseUrl }
                         if (currentEditType != AiProviderType.FIREBASE_AI &&
                             !AiEndpointSecurity.isValidEndpointUrl(resolvedUrl)
@@ -920,7 +1039,7 @@ fun AiProviderManagerScreen(
                             selectedModel = selectedModel.trim().ifBlank { currentEditType.defaultModel },
                             temperature = temperature
                         )
-                        viewModel.saveAiProviderConfig(finalConfig, inputApiKey)
+                        viewModel.saveAiProviderConfig(finalConfig, trimmedKey)
                         showEditDialog = false
                         Toast.makeText(context, "'${finalConfig.name}' সংরক্ষিত হয়েছে!", Toast.LENGTH_SHORT).show()
                     },
