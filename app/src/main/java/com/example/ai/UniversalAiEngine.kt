@@ -28,7 +28,11 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
-class UniversalAiEngine(private val context: Context) {
+class UniversalAiEngine(
+    private val context: Context,
+    private val adapterFactory: ((AiProviderConfig) -> UniversalAiProvider)? = null,
+    private val keyReader: ((String) -> String?)? = null
+) {
 
     private val TAG = "UniversalAiEngine"
     val secureStorage = SecureApiKeyStorage(context)
@@ -77,7 +81,11 @@ class UniversalAiEngine(private val context: Context) {
                     _activeConfig.value = active
                 }
 
-                val backupId = prefs[KEY_BACKUP_PROVIDER_ID]
+                val backupId = if (prefs.contains(KEY_BACKUP_PROVIDER_ID)) {
+                    prefs[KEY_BACKUP_PROVIDER_ID]?.takeIf { it.isNotBlank() }
+                } else {
+                    "provider_openrouter"
+                }
                 val backup = _allConfigs.value.firstOrNull { it.id == backupId }
                 _backupConfig.value = backup
 
@@ -104,7 +112,7 @@ class UniversalAiEngine(private val context: Context) {
                 if (providerId != null) {
                     prefs[KEY_BACKUP_PROVIDER_ID] = providerId
                 } else {
-                    prefs.remove(KEY_BACKUP_PROVIDER_ID)
+                    prefs[KEY_BACKUP_PROVIDER_ID] = ""
                 }
             }
         }
@@ -159,7 +167,7 @@ class UniversalAiEngine(private val context: Context) {
             _backupConfig.value = null
             scope.launch {
                 context.dataStore.edit { prefs ->
-                    prefs.remove(KEY_BACKUP_PROVIDER_ID)
+                    prefs[KEY_BACKUP_PROVIDER_ID] = ""
                 }
             }
         }
@@ -171,7 +179,7 @@ class UniversalAiEngine(private val context: Context) {
         val config = _allConfigs.value.firstOrNull { it.id == providerId }
             ?: return ConnectionTestResult(false, 404, "প্রোভাইডার কনফিগারেশন পাওয়া যায়নি।")
 
-        val key = SecureApiKeyStorage.normalizeKey(apiKeyOverride ?: secureStorage.getApiKey(providerId))
+        val key = SecureApiKeyStorage.normalizeKey(apiKeyOverride ?: readSavedApiKey(providerId))
         val keyError = if (config.type == AiProviderType.FIREBASE_AI) {
             null
         } else {
@@ -201,13 +209,13 @@ class UniversalAiEngine(private val context: Context) {
     }
 
     suspend fun fetchModelsForConfig(config: AiProviderConfig, apiKeyOverride: String? = null): List<AiModelInfo> {
-        val key = SecureApiKeyStorage.normalizeKey(apiKeyOverride ?: secureStorage.getApiKey(config.id))
+        val key = SecureApiKeyStorage.normalizeKey(apiKeyOverride ?: readSavedApiKey(config.id))
         val adapter = createAdapter(config)
         return adapter.fetchModels(key)
     }
 
     fun diagnoseProviderKey(config: AiProviderConfig): SecureApiKeyStorage.ApiKeyDiagnostic {
-        val savedKey = if (config.type == AiProviderType.FIREBASE_AI) null else secureStorage.getApiKey(config.id)
+        val savedKey = if (config.type == AiProviderType.FIREBASE_AI) null else readSavedApiKey(config.id)
         return SecureApiKeyStorage.diagnoseKey(savedKey, config.type)
     }
 
@@ -260,10 +268,12 @@ class UniversalAiEngine(private val context: Context) {
         callBlock: suspend (UniversalAiProvider, String) -> AiAssistantResponse
     ): AiAssistantResponse {
         val active = _activeConfig.value
-        val activeKey = SecureApiKeyStorage.normalizeKey(secureStorage.getApiKey(active.id))
+        val activeKey = SecureApiKeyStorage.normalizeKey(readSavedApiKey(active.id))
 
-        // Explicit BYOK validation: do not silently leak user prompts to Firebase when user selected a BYOK provider
+        // Explicit BYOK validation: try configured backup first if active key is blank; do not silently leak to Firebase unless configured as backup
         if (requiresApiKey(active) && activeKey.isBlank()) {
+            val backupResp = tryBackupProvider(active.id, callBlock)
+            if (backupResp != null) return backupResp
             return AiAssistantResponse(
                 replyText = "${active.name} এর API Key কনফিগার করা নেই। অনুগ্রহ করে সেটিংস -> 'AI Providers' এ গিয়ে আপনার API Key যুক্ত করুন অথবা Firebase AI প্রোভাইডার নির্বাচন করুন।",
                 isError = true
@@ -315,7 +325,7 @@ class UniversalAiEngine(private val context: Context) {
     ): AiAssistantResponse? {
         val backup = _backupConfig.value ?: return null
         if (backup.id == activeId) return null
-        val backupKey = SecureApiKeyStorage.normalizeKey(secureStorage.getApiKey(backup.id))
+        val backupKey = SecureApiKeyStorage.normalizeKey(readSavedApiKey(backup.id))
         if (requiresApiKey(backup) && backupKey.isBlank()) return null
         if (backup.type != AiProviderType.FIREBASE_AI && SecureApiKeyStorage.hasInternalWhitespace(backupKey)) return null
 
@@ -338,7 +348,12 @@ class UniversalAiEngine(private val context: Context) {
         return errorKeywords.any { reply.contains(it) }
     }
 
+    private fun readSavedApiKey(providerId: String): String? {
+        return if (keyReader != null) keyReader.invoke(providerId) else secureStorage.getApiKey(providerId)
+    }
+
     private fun createAdapter(config: AiProviderConfig): UniversalAiProvider {
+        adapterFactory?.let { return it(config) }
         return when (config.type) {
             AiProviderType.GOOGLE_GEMINI -> GeminiDirectProviderAdapter(config)
             AiProviderType.OPEN_ROUTER -> OpenRouterProviderAdapter(config)

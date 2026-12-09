@@ -1,16 +1,26 @@
 package com.example
 
+import android.content.Context
+import androidx.datastore.preferences.core.edit
+import androidx.test.core.app.ApplicationProvider
+import com.example.ai.AiAssistantResponse
+import com.example.ai.UniversalAiEngine
 import com.example.ai.model.AiEndpointSecurity
+import com.example.ai.model.AiModelInfo
 import com.example.ai.model.AiProviderConfig
 import com.example.ai.model.AiProviderType
+import com.example.ai.model.ConnectionTestResult
 import com.example.ai.providers.GeminiDirectProviderAdapter
 import com.example.ai.providers.OpenAiCompatibleProviderAdapter
 import com.example.ai.providers.OpenRouterProviderAdapter
+import com.example.ai.providers.UniversalAiProvider
 import com.example.ai.research.VerificationStatus
 import com.example.ai.research.WebResearchAndFactEngine
 import com.example.ai.research.WebSource
 import com.example.ai.skills.SkillsEngine
+import com.example.data.local.entity.ConversationEntity
 import com.example.data.local.entity.InstalledSkillEntity
+import com.example.data.preferences.dataStore
 import com.example.github.AuditStatus
 import com.example.github.CompatibilityType
 import com.example.github.GitHubApiClient
@@ -240,5 +250,189 @@ class JarvisSecurityAndAiTest {
         val customTest = custom.testConnection("sk-custom bad")
         assertFalse(customTest.isSuccess)
         assertEquals(400, customTest.statusCode)
+    }
+
+    @Test
+    fun universalAiEngine_blankActiveKey_usesConfiguredBackupWhenBackupHasKey() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.dataStore.edit { it.clear() }
+        val keys = mapOf(
+            "provider_gemini" to "",
+            "provider_openrouter" to "sk-or-v1-validkey1234567890"
+        )
+        val createdAdapters = mutableMapOf<String, FakeUniversalAiProvider>()
+        val engine = UniversalAiEngine(
+            context = context,
+            adapterFactory = { config ->
+                createdAdapters.getOrPut(config.id) {
+                    FakeUniversalAiProvider(config) { apiKey ->
+                        if (config.id == "provider_openrouter") {
+                            AiAssistantResponse(replyText = "Backup reply with $apiKey")
+                        } else {
+                            AiAssistantResponse(replyText = "Primary reply")
+                        }
+                    }
+                }
+            },
+            keyReader = { keys[it] }
+        )
+
+        val response = engine.processQuery("hello", emptyList(), "User")
+        assertFalse(response.isError)
+        assertTrue(response.replyText.contains("Backup reply"))
+        assertTrue(response.replyText.contains("ব্যাকআপ ইঞ্জিন"))
+        assertNull(createdAdapters["provider_gemini"])
+        assertEquals(1, createdAdapters["provider_openrouter"]?.callCount)
+    }
+
+    @Test
+    fun universalAiEngine_blankActiveKey_returnsNoKeyErrorWhenNoBackupCanAnswer() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.dataStore.edit { it.clear() }
+
+        // Case 1: Backup provider also has blank key
+        val emptyKeys = emptyMap<String, String>()
+        val noKeyAdapters = mutableMapOf<String, FakeUniversalAiProvider>()
+        val engineNoBackupKey = UniversalAiEngine(
+            context = context,
+            adapterFactory = { config ->
+                noKeyAdapters.getOrPut(config.id) {
+                    FakeUniversalAiProvider(config) { AiAssistantResponse(replyText = "Unexpected") }
+                }
+            },
+            keyReader = { emptyKeys[it] }
+        )
+
+        val noKeyResp = engineNoBackupKey.processQuery("hello", emptyList(), "User")
+        assertTrue(noKeyResp.isError)
+        assertTrue(noKeyResp.replyText.contains("API Key কনফিগার করা নেই"))
+        assertTrue(noKeyAdapters.isEmpty())
+
+        // Case 2: Backup provider has a key, but its call fails
+        val backupOnlyKeys = mapOf("provider_openrouter" to "sk-or-v1-validkey1234567890")
+        val failingBackupAdapters = mutableMapOf<String, FakeUniversalAiProvider>()
+        val engineFailingBackup = UniversalAiEngine(
+            context = context,
+            adapterFactory = { config ->
+                failingBackupAdapters.getOrPut(config.id) {
+                    FakeUniversalAiProvider(config) {
+                        AiAssistantResponse(replyText = "Backup failed", isError = true)
+                    }
+                }
+            },
+            keyReader = { backupOnlyKeys[it] }
+        )
+
+        val failingBackupResp = engineFailingBackup.processQuery("hello", emptyList(), "User")
+        assertTrue(failingBackupResp.isError)
+        assertTrue(failingBackupResp.replyText.contains("API Key কনফিগার করা নেই"))
+        assertEquals(1, failingBackupAdapters["provider_openrouter"]?.callCount)
+    }
+
+    @Test
+    fun universalAiEngine_internalWhitespaceActiveKey_rejectsWithoutCallingBackup() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.dataStore.edit { it.clear() }
+        val keys = mapOf(
+            "provider_gemini" to "AIzaSyBad KeyWithSpace",
+            "provider_openrouter" to "sk-or-v1-validkey1234567890"
+        )
+        val adapters = mutableMapOf<String, FakeUniversalAiProvider>()
+        val engine = UniversalAiEngine(
+            context = context,
+            adapterFactory = { config ->
+                adapters.getOrPut(config.id) {
+                    FakeUniversalAiProvider(config) { AiAssistantResponse(replyText = "Unexpected") }
+                }
+            },
+            keyReader = { keys[it] }
+        )
+
+        val response = engine.processQuery("hello", emptyList(), "User")
+        assertTrue(response.isError)
+        assertTrue(response.replyText.contains("স্পেস বা নতুন লাইন"))
+        assertTrue(adapters.isEmpty())
+    }
+
+    @Test
+    fun universalAiEngine_apiCallFailure_respectsIsBackupEnabledFlag() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        context.dataStore.edit { it.clear() }
+        try {
+            val keys = mapOf(
+                "provider_gemini" to "AIzaSyValidKey123456789012345",
+                "provider_openrouter" to "sk-or-v1-validkey1234567890"
+            )
+            val adapters = mutableMapOf<String, FakeUniversalAiProvider>()
+            val engine = UniversalAiEngine(
+                context = context,
+                adapterFactory = { config ->
+                    adapters.getOrPut(config.id) {
+                        FakeUniversalAiProvider(config) {
+                            if (config.id == "provider_gemini") {
+                                AiAssistantResponse(
+                                    replyText = "HTTP 429 Quota Exceeded",
+                                    isError = true,
+                                    isRetryableError = true
+                                )
+                            } else {
+                                AiAssistantResponse(replyText = "Backup response")
+                            }
+                        }
+                    }
+                },
+                keyReader = { keys[it] }
+            )
+
+            // With backup disabled (default), API call failure does not trigger backup
+            val respDisabled = engine.processQuery("hello", emptyList(), "User")
+            assertTrue(respDisabled.isError)
+            assertEquals(1, adapters["provider_gemini"]?.callCount)
+            assertNull(adapters["provider_openrouter"])
+
+            // With backup enabled, API call failure triggers backup
+            engine.setBackupEnabled(true)
+            val respEnabled = engine.processQuery("hello", emptyList(), "User")
+            assertFalse(respEnabled.isError)
+            assertTrue(respEnabled.replyText.contains("Backup response"))
+            assertEquals(1, adapters["provider_openrouter"]?.callCount)
+        } finally {
+            context.dataStore.edit { it.clear() }
+        }
+    }
+
+    private class FakeUniversalAiProvider(
+        override val config: AiProviderConfig,
+        private val handler: (String) -> AiAssistantResponse
+    ) : UniversalAiProvider {
+        override val id: String = config.id
+        override val type: AiProviderType = config.type
+        var callCount: Int = 0
+            private set
+
+        override suspend fun testConnection(apiKey: String) = ConnectionTestResult(true, 200, "OK")
+        override suspend fun fetchModels(apiKey: String) = emptyList<AiModelInfo>()
+
+        override suspend fun generateResponse(
+            prompt: String,
+            history: List<ConversationEntity>,
+            userName: String,
+            apiKey: String
+        ): AiAssistantResponse {
+            callCount++
+            return handler(apiKey)
+        }
+
+        override suspend fun generateMultimodalResponse(
+            prompt: String,
+            imageBase64: String,
+            mimeType: String,
+            history: List<ConversationEntity>,
+            userName: String,
+            apiKey: String
+        ): AiAssistantResponse {
+            callCount++
+            return handler(apiKey)
+        }
     }
 }
