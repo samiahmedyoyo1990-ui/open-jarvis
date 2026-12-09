@@ -1,11 +1,11 @@
 package com.example.ai.security
 
 import android.content.Context
-import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
+import com.example.ai.model.AiProviderType
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -18,6 +18,15 @@ import javax.crypto.spec.GCMParameterSpec
  * At rest, credentials are protected by the hardware-backed keystore.
  */
 class SecureApiKeyStorage(private val context: Context) {
+
+    data class ApiKeyDiagnostic(
+        val isSaved: Boolean,
+        val isWellFormed: Boolean,
+        val hasInternalWhitespace: Boolean,
+        val trimmedLength: Int,
+        val minExpectedLength: Int,
+        val summary: String
+    )
 
     private val TAG = "SecureApiKeyStorage"
     private val PREFS_NAME = "jarvis_secure_keystore_vault"
@@ -63,8 +72,13 @@ class SecureApiKeyStorage(private val context: Context) {
     }
 
     fun saveApiKey(providerId: String, apiKey: String) {
-        if (apiKey.isBlank()) {
+        val cleanKey = normalizeKey(apiKey)
+        if (cleanKey.isBlank()) {
             removeApiKey(providerId)
+            return
+        }
+        if (hasInternalWhitespace(cleanKey)) {
+            Log.w(TAG, "Refusing to store API key with internal whitespace for provider: $providerId")
             return
         }
 
@@ -72,7 +86,7 @@ class SecureApiKeyStorage(private val context: Context) {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, getSecretKey())
             val iv = cipher.iv
-            val cipherText = cipher.doFinal(apiKey.toByteArray(Charsets.UTF_8))
+            val cipherText = cipher.doFinal(cleanKey.toByteArray(Charsets.UTF_8))
 
             // Combine IV + ciphertext
             val combined = ByteArray(iv.size + cipherText.size)
@@ -102,7 +116,7 @@ class SecureApiKeyStorage(private val context: Context) {
             cipher.init(Cipher.DECRYPT_MODE, getSecretKey(), spec)
 
             val decryptedBytes = cipher.doFinal(cipherText)
-            String(decryptedBytes, Charsets.UTF_8)
+            String(decryptedBytes, Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to decrypt API key for provider: $providerId", e)
             null
@@ -119,6 +133,83 @@ class SecureApiKeyStorage(private val context: Context) {
     }
 
     companion object {
+        fun normalizeKey(rawKey: String?): String {
+            return rawKey?.trim().orEmpty()
+        }
+
+        fun hasInternalWhitespace(rawKey: String?): Boolean {
+            val trimmed = normalizeKey(rawKey)
+            return trimmed.any { it.isWhitespace() }
+        }
+
+        /**
+         * Returns null when the key is valid, or an actionable Bengali error message when invalid.
+         */
+        fun validateApiKey(rawKey: String?, allowBlank: Boolean = false): String? {
+            val trimmed = normalizeKey(rawKey)
+            if (trimmed.isBlank()) {
+                return if (allowBlank) null else "API Key প্রদান করা হয়নি।"
+            }
+            if (trimmed.any { it.isWhitespace() }) {
+                return "API Key-এর ভেতরে স্পেস বা নতুন লাইন রয়েছে। অনুগ্রহ করে মাঝের স্পেস মুছে সঠিক কী পেস্ট করুন।"
+            }
+            return null
+        }
+
+        fun minExpectedLengthFor(providerType: AiProviderType): Int {
+            return when (providerType) {
+                AiProviderType.GOOGLE_GEMINI -> 20
+                AiProviderType.OPEN_ROUTER -> 20
+                AiProviderType.CUSTOM_OPENAI -> 8
+                AiProviderType.FIREBASE_AI -> 0
+            }
+        }
+
+        fun diagnoseKey(rawKey: String?, providerType: AiProviderType): ApiKeyDiagnostic {
+            if (providerType == AiProviderType.FIREBASE_AI) {
+                return ApiKeyDiagnostic(
+                    isSaved = true,
+                    isWellFormed = true,
+                    hasInternalWhitespace = false,
+                    trimmedLength = 0,
+                    minExpectedLength = 0,
+                    summary = "Built-in App Check Token (BYOK Key প্রয়োজন নেই)"
+                )
+            }
+
+            val trimmed = normalizeKey(rawKey)
+            val minLen = minExpectedLengthFor(providerType)
+            if (trimmed.isEmpty()) {
+                return ApiKeyDiagnostic(
+                    isSaved = false,
+                    isWellFormed = false,
+                    hasInternalWhitespace = false,
+                    trimmedLength = 0,
+                    minExpectedLength = minLen,
+                    summary = "Key সংরক্ষিত নেই"
+                )
+            }
+
+            val internalWhitespace = trimmed.any { it.isWhitespace() }
+            val plausibleLength = trimmed.length >= minLen
+            val wellFormed = !internalWhitespace && plausibleLength
+
+            val summary = when {
+                internalWhitespace -> "ত্রুটিপূর্ণ ফরম্যাট: ভেতরে স্পেস বা নতুন লাইন আছে"
+                !plausibleLength -> "সন্দেহজনক দৈর্ঘ্য (${trimmed.length} অক্ষর — অন্তত $minLen অক্ষর প্রত্যাশিত)"
+                else -> "সঠিক ফরম্যাট (${trimmed.length} অক্ষর, কোনো স্পেস নেই)"
+            }
+
+            return ApiKeyDiagnostic(
+                isSaved = true,
+                isWellFormed = wellFormed,
+                hasInternalWhitespace = internalWhitespace,
+                trimmedLength = trimmed.length,
+                minExpectedLength = minLen,
+                summary = summary
+            )
+        }
+
         fun maskKey(key: String): String {
             val clean = key.trim()
             if (clean.length <= 8) return "••••••••"
