@@ -168,4 +168,5 @@ class SkillsEngine(private val context: Context) {
     fun isSkillActive(skillId: String): Boolean {
         return _skills.value.find { it.id == skillId }?.isEnabled ?: true
     }
+
 }
